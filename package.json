@@ -1,0 +1,31 @@
+{
+  "name": "layer-change-message-service",
+  "version": "1.0.0",
+  "description": "单机图层变更消息服务：固定订阅名单、容量控制、按图层顺序投递、凭据有效期、交还暂挂与恢复版本语义、SQLite 持久化",
+  "type": "commonjs",
+  "main": "dist/server.js",
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "start": "node dist/server.js --config config/service.config.json",
+    "verify": "npm run build && node scripts/verify.mjs",
+    "demo": "npm run verify",
+    "test": "npm run verify"
+  },
+  "keywords": [
+    "cartography",
+    "layer",
+    "message-queue",
+    "sqlite",
+    "subscriptions"
+  ],
+  "license": "MIT",
+  "dependencies": {
+    "better-sqlite3": "^12.4.1"
+  },
+  "devDependencies": {
+    "@types/better-sqlite3": "^7.6.13",
+    "@types/node": "^22.10.2",
+    "typescript": "^5.7.2"
+  }
+}

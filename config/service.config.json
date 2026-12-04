@@ -1,0 +1,16 @@
+{
+  "host": "127.0.0.1",
+  "port": 18080,
+  "dataFile": "../data/layer-changes.db",
+  "credentialTtlMs": 30000,
+  "capacity": 200,
+  "sweepIntervalMs": 1000,
+  "adminToken": "local-recovery-admin-token",
+  "publishers": [
+    { "id": "cartography-publisher", "token": "local-publisher-token" }
+  ],
+  "subscribers": [
+    { "id": "preview", "label": "预览程序", "token": "local-preview-token" },
+    { "id": "validator", "label": "校验程序", "token": "local-validator-token" }
+  ]
+}
