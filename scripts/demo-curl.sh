@@ -107,7 +107,18 @@ curl -s -X POST "$B/v1/ack" -H 'Content-Type: application/json' \
   -H 'X-Subscriber-Id: validator' -H "X-Subscriber-Token: $VAL_TOKEN" \
   -d "{\"credential\":\"$(echo "$C" | jqget credential)\"}" | node -e "let s='';process.stdin.on('data',d=>s+=d).on('end',()=>{const j=JSON.parse(s);console.log('  validator 确认第2条: released='+j.released+' used='+j.capacityUsed)})"
 
-hr "7. 最终容量"
+hr "7. 64 位大恢复版本：精确接收、相邻大版本可区分（字符串表示）"
+echo "  上报 version=9007199254740992（2^53，超出 JS Number 精确范围）:"
+curl -s -X POST "$B/v1/layers/$LAYER/recovery" -H 'Content-Type: application/json' \
+  -H "X-Admin-Token: $ADMIN_TOKEN" -d '{"version":9007199254740992}' | node -e "let s='';process.stdin.on('data',d=>s+=d).on('end',()=>{const j=JSON.parse(s);console.log('   -> advanced='+j.advanced+' currentVersion='+JSON.stringify(j.currentVersion)+'（精确十进制字符串）')})"
+echo "  上报相邻大版本 9007199254740993（旧实现会把它舍入成同一个）:"
+curl -s -X POST "$B/v1/layers/$LAYER/recovery" -H 'Content-Type: application/json' \
+  -H "X-Admin-Token: $ADMIN_TOKEN" -d '{"version":9007199254740993}' | node -e "let s='';process.stdin.on('data',d=>s+=d).on('end',()=>{const j=JSON.parse(s);console.log('   -> advanced='+j.advanced+' currentVersion='+JSON.stringify(j.currentVersion)+'（相邻大版本被区分，水位推进）')})"
+echo "  越界值 18446744073709551616（2^64）应返回 400:"
+curl -s -w '\n  -> HTTP %{http_code}\n' -X POST "$B/v1/layers/$LAYER/recovery" -H 'Content-Type: application/json' \
+  -H "X-Admin-Token: $ADMIN_TOKEN" -d '{"version":18446744073709551616}'
+
+hr "8. 最终容量"
 curl -s "$B/health" | node -e "let s='';process.stdin.on('data',d=>s+=d).on('end',()=>{const j=JSON.parse(s);console.log('  capacity used='+j.capacity.used+' / limit='+j.capacity.limit+'（演示消息已全部释放）')})"
 echo
 echo "演示完成。完整断言式验证（并发/过期重投/暂挂版本/SIGKILL 重启等）请运行: npm run verify"

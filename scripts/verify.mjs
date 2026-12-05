@@ -12,6 +12,7 @@
  * 全程通常在 20 秒内完成（凭据 TTL 测试配置为 8 秒，含一次过期等待）。
  */
 import { spawn } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import {
   mkdirSync,
   writeFileSync,
@@ -24,6 +25,7 @@ import {
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { setTimeout as sleep } from 'node:timers/promises';
+import Database from 'better-sqlite3';
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
 const RUN_DIR = join(ROOT, '.verify-run');
@@ -86,15 +88,16 @@ async function api(method, path, opts = {}) {
     headers['x-publisher-token'] = opts.pub.token;
   }
   if (opts.admin) headers['x-admin-token'] = ADMIN_TOKEN;
-  if (opts.body !== undefined) headers['content-type'] = 'application/json';
+  if (opts.body !== undefined || opts.rawBody !== undefined) headers['content-type'] = 'application/json';
+
+  // rawBody 用于发送超出 JS Number 精确范围的整数字面量（如 18446744073709551615），
+  // 避免 JSON.stringify 在客户端侧就先舍入
+  const payload =
+    opts.rawBody !== undefined ? opts.rawBody : opts.body !== undefined ? JSON.stringify(opts.body) : undefined;
 
   let res;
   try {
-    res = await fetch(`${BASE}${path}`, {
-      method,
-      headers,
-      body: opts.body !== undefined ? JSON.stringify(opts.body) : undefined,
-    });
+    res = await fetch(`${BASE}${path}`, { method, headers, body: payload });
   } catch (err) {
     return { status: 0, json: null, text: `网络错误: ${err.message}` };
   }
@@ -119,6 +122,12 @@ const ack = (sub, credential) => api('POST', '/v1/ack', { sub, body: { credentia
 const returnSuspend = (sub, credential) => api('POST', '/v1/return', { sub, body: { credential } });
 const recovery = (layer, version) =>
   api('POST', `/v1/layers/${encodeURIComponent(layer)}/recovery`, { admin: true, body: { version } });
+/** 以原始 JSON 文本上报版本：大版本（>2^53-1）必须逐字发送，客户端不做任何舍入 */
+const recoveryRaw = (layer, rawVersionText) =>
+  api('POST', `/v1/layers/${encodeURIComponent(layer)}/recovery`, {
+    admin: true,
+    rawBody: `{"version":${rawVersionText}}`,
+  });
 const publish = (pub, layer, payload) =>
   api('POST', '/v1/publish', { pub, body: { layer, payload } });
 
@@ -156,10 +165,10 @@ async function drainLayer(sub, layer, seen) {
 }
 
 // ---------- 进程管理 ----------
-function startServer() {
+function startServer(configPath = CONFIG_PATH, logPath = SERVER_LOG) {
   return new Promise((resolve, reject) => {
-    const logStream = createWriteStream(SERVER_LOG, { flags: 'a' });
-    const child = spawn(process.execPath, [SERVER_JS, '--config', CONFIG_PATH], {
+    const logStream = createWriteStream(logPath, { flags: 'a' });
+    const child = spawn(process.execPath, [SERVER_JS, '--config', configPath], {
       cwd: ROOT,
       stdio: ['ignore', 'pipe', 'pipe'],
     });
@@ -201,7 +210,7 @@ function startServer() {
       if (!settled) {
         settled = true;
         clearTimeout(timer);
-        reject(new Error(`服务进程提前退出 code=${code} signal=${signal}，日志：${SERVER_LOG}`));
+        reject(new Error(`服务进程提前退出 code=${code} signal=${signal}，日志：${logPath}`));
       }
     });
     child.on('error', (err) => {
@@ -209,6 +218,35 @@ function startServer() {
         settled = true;
         reject(err);
       }
+    });
+  });
+}
+
+/** 启动一个**预期拒绝启动**的服务（如旧库含可疑版本）：等待进程退出并收集输出 */
+function startServerExpectExit(configPath, logPath) {
+  return new Promise((resolve) => {
+    const logStream = createWriteStream(logPath, { flags: 'a' });
+    const child = spawn(process.execPath, [SERVER_JS, '--config', configPath], {
+      cwd: ROOT,
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    let output = '';
+    child.stdout.on('data', (chunk) => {
+      output += chunk.toString();
+      logStream.write(chunk);
+    });
+    child.stderr.on('data', (chunk) => {
+      output += chunk.toString();
+      logStream.write(chunk);
+    });
+    const timer = setTimeout(() => {
+      child.kill('SIGKILL');
+    }, 10000);
+    timer.unref();
+    child.on('exit', (code, signal) => {
+      clearTimeout(timer);
+      logStream.end();
+      resolve({ code, signal, output });
     });
   });
 }
@@ -698,9 +736,351 @@ async function main() {
   r = await health();
   check('重启恢复场景结束后容量 0', r.json?.capacity?.used === 0);
 
-  // ===== 汇总 =====
+  // ===== 阶段 7：64 位无符号大恢复版本（相邻大版本 / 最大版本 / 非法值 / 重启延续） =====
+  // 大版本（> 2^53-1）在 JS Number 中会被舍入：历史上相邻大版本被当成同一个，
+  // 导致「当前版本 > 暂挂基准」永不成立、校验订阅卡在暂挂。本阶段逐字发送
+  // 大版本 JSON 整数，验证全链路精确处理。
+  section('阶段 7 · 64 位无符号恢复版本：相邻大版本推进 / 最大版本 / 非法值拒绝');
+  const V0 = '9007199254740992'; // 2^53：Number 无法精确表示 +1 的起点
+  const V1 = '9007199254740993'; // 2^53 + 1（与 V0 相邻，旧实现会舍入成同一个）
+  const V2 = '9007199254740994';
+  const V3 = '9007199254740995';
+  const U64_MAX = '18446744073709551615'; // 2^64 - 1
+  const U64_MAX_MINUS_1 = '18446744073709551614';
+  const U64_OVERFLOW = '18446744073709551616'; // 2^64：越界
+
+  // —— 7a 相邻大版本能推进水位并解挂；指定图层与跨图层领取判断一致 ——
+  r = await recoveryRaw('bigadj', V0);
+  assertHttp('上报大版本 V0=2^53 成功', r, 200);
+  check('大版本在响应中以精确十进制字符串返回',
+    r.json?.currentVersion === V0 && r.json?.receivedVersion === V0
+      && typeof r.json?.currentVersion === 'string',
+    JSON.stringify(r.json));
+  check('大版本推进标记 advanced=true', r.json?.advanced === true);
+
+  r = await publish(PUBLISHERS[0], 'bigadj', { tag: 'BIG1' });
+  assertHttp('发布 BIG1（bigadj）', r, 201);
+
+  r = await claim(VALIDATOR, 'bigadj');
+  assertHttp('validator 领取 BIG1', r, 200);
+  check('领取快照为大版本字符串 V0', r.json?.recoveryVersionAtClaim === V0, r.text.slice(0, 200));
+  const vBIG1 = r.json.credential;
+
+  r = await returnSuspend(VALIDATOR, vBIG1);
+  assertHttp('validator 交还 BIG1 并暂挂（基准 V0）', r, 200);
+  check('暂挂基准/当前版本均为大版本字符串，resumeVersion=V0+1 精确 +1',
+    r.json?.suspension?.baseVersion === V0 && r.json?.suspension?.currentVersion === V0
+      && r.json?.suspension?.active === true && r.json?.suspension?.resumeVersion === V1,
+    JSON.stringify(r.json?.suspension));
+
+  r = await claim(VALIDATOR, 'bigadj');
+  assertHttp('指定图层领取被暂挂拒绝', r, 409, 'LAYER_SUSPENDED');
+  check('暂挂报错中的大版本也是精确字符串（base/current/resume）',
+    r.json?.error?.details?.suspendBaseVersion === V0 && r.json?.error?.details?.currentVersion === V0
+      && r.json?.error?.details?.resumeVersion === V1,
+    JSON.stringify(r.json?.error?.details));
+
+  r = await claim(VALIDATOR, undefined);
+  check('跨图层领取对同一暂挂判断一致（跳过 bigadj，无可领消息）',
+    r.status === 200 && r.json?.claimed === false && r.json?.reason === 'NO_CLAIMABLE',
+    r.text.slice(0, 200));
+
+  r = await recoveryRaw('bigadj', V1);
+  assertHttp('上报相邻大版本 V1=V0+1', r, 200);
+  check('相邻大版本被区分为两个版本：V1 推进水位（旧实现的缺陷点）',
+    r.json?.advanced === true && r.json?.currentVersion === V1, JSON.stringify(r.json));
+  check('V1 解除基于 V0 的暂挂（lifted 报告 validator）',
+    r.json?.lifted?.some((x) => x.subscriberId === 'validator' && x.baseVersion === V0),
+    JSON.stringify(r.json?.lifted));
+
+  r = await claim(VALIDATOR, 'bigadj');
+  assertHttp('解挂后 validator 重领 BIG1', r, 200);
+  check('重领快照版本=V1', r.json?.message?.payload?.tag === 'BIG1' && r.json?.recoveryVersionAtClaim === V1);
+  r = await ack(VALIDATOR, r.json.credential);
+  check('validator 确认 BIG1', r.status === 200 && r.json?.released === false);
+  r = await claim(PREVIEW, 'bigadj');
+  check('preview 领取 BIG1（快照 V1）', r.json?.message?.payload?.tag === 'BIG1' && r.json?.recoveryVersionAtClaim === V1);
+  r = await ack(PREVIEW, r.json.credential);
+  check('BIG1 双方确认后释放容量', r.json?.released === true && r.json?.capacityUsed === 0, r.text.slice(0, 160));
+
+  // —— 7b 大版本下重复与乱序旧通知仍不能解挂 ——
+  r = await recoveryRaw('bigadj', V2);
+  check('上报 V2 推进', r.json?.advanced === true && r.json?.currentVersion === V2);
+  r = await publish(PUBLISHERS[1], 'bigadj', { tag: 'BIG2' });
+  r = await claim(VALIDATOR, 'bigadj');
+  check('validator 领取 BIG2（快照 V2）', r.json?.recoveryVersionAtClaim === V2);
+  const vBIG2 = r.json.credential;
+  r = await returnSuspend(VALIDATOR, vBIG2);
+  check('暂挂 BIG2 基准=V2 生效', r.json?.suspension?.active === true && r.json?.suspension?.baseVersion === V2);
+
+  r = await recoveryRaw('bigadj', V1);
+  check('乱序旧大版本 V1 不推进', r.json?.advanced === false && r.json?.currentVersion === V2);
+  r = await claim(VALIDATOR, 'bigadj');
+  check('乱序旧大版本不能解挂', r.status === 409 && r.json?.error?.code === 'LAYER_SUSPENDED');
+
+  r = await recoveryRaw('bigadj', V2);
+  check('重复同版本 V2 不推进', r.json?.advanced === false && r.json?.currentVersion === V2);
+  r = await claim(VALIDATOR, 'bigadj');
+  check('重复同版本通知不能解挂', r.status === 409 && r.json?.error?.code === 'LAYER_SUSPENDED');
+
+  r = await recoveryRaw('bigadj', V3);
+  check('更高版本 V3 推进并解挂',
+    r.json?.advanced === true && r.json?.lifted?.some((x) => x.subscriberId === 'validator' && x.baseVersion === V2),
+    JSON.stringify(r.json));
+  r = await claim(VALIDATOR, 'bigadj');
+  check('解挂后重领 BIG2', r.json?.message?.payload?.tag === 'BIG2' && r.json?.recoveryVersionAtClaim === V3);
+  r = await ack(VALIDATOR, r.json.credential);
+  r = await claim(PREVIEW, 'bigadj');
+  r = await ack(PREVIEW, r.json.credential);
+  check('BIG2 双方确认后释放容量', r.json?.released === true && r.json?.capacityUsed === 0);
+
+  // —— 7c 最大版本（2^64-1）可上报、参与暂挂判断，基准到顶时明确无更高版本 ——
+  r = await recoveryRaw('bigmax', U64_MAX);
+  assertHttp('上报最大版本 2^64-1 成功', r, 200);
+  check('最大版本精确落库并返回', r.json?.advanced === true && r.json?.currentVersion === U64_MAX);
+  r = await recoveryRaw('bigmax', U64_MAX);
+  check('最大版本重复上报幂等（advanced=false，不回退）',
+    r.json?.advanced === false && r.json?.currentVersion === U64_MAX);
+
+  r = await publish(PUBLISHERS[0], 'bigmax', { tag: 'BIGM' });
+  r = await claim(VALIDATOR, 'bigmax');
+  check('validator 领取 BIGM（快照为最大版本字符串）', r.json?.recoveryVersionAtClaim === U64_MAX);
+  const vBIGM = r.json.credential;
+  r = await returnSuspend(VALIDATOR, vBIGM);
+  check('基准=最大版本时暂挂生效且 resumeVersion=null（不存在更高版本）',
+    r.json?.suspension?.active === true && r.json?.suspension?.baseVersion === U64_MAX
+      && r.json?.suspension?.resumeVersion === null,
+    JSON.stringify(r.json?.suspension));
+  r = await claim(VALIDATOR, 'bigmax');
+  check('基准到顶的暂挂在报错中同样明确 resumeVersion=null',
+    r.status === 409 && r.json?.error?.code === 'LAYER_SUSPENDED'
+      && r.json?.error?.details?.resumeVersion === null
+      && r.json?.error?.details?.suspendBaseVersion === U64_MAX,
+    JSON.stringify(r.json?.error?.details));
+  r = await claim(PREVIEW, 'bigmax');
+  check('隔离性：preview 不受 validator 最大版本暂挂影响，领到 BIGM', r.json?.message?.payload?.tag === 'BIGM');
+  r = await ack(PREVIEW, r.json.credential);
+  check('preview 确认 BIGM（validator 的暂挂不可解除，消息留存）', r.status === 200 && r.json?.released === false);
+
+  // —— 7d 非法 / 越界版本：一律 400 且不改图层状态 ——
+  const invalidVersions = [
+    ['0', '零'], ['-1', '负数'], ['1.5', '小数'], ['"5"', '字符串'],
+    ['true', '布尔值'], ['null', 'null'], ['{}', '对象'],
+    [U64_OVERFLOW, '2^64 越界'], ['9007199254740993.5', '大数带小数'],
+  ];
+  for (const [raw, label] of invalidVersions) {
+    r = await api('POST', '/v1/layers/bigerr/recovery', { admin: true, rawBody: `{"version":${raw}}` });
+    check(`非法版本（${label}）报 400 INVALID_REQUEST`, r.status === 400 && r.json?.error?.code === 'INVALID_REQUEST',
+      `实际 ${r.status}/${r.json?.error?.code}`);
+  }
+  r = await recovery('bigerr', 3);
+  check('非法上报未改变图层状态：首个合法版本 v3 仍为 advanced=true current=3',
+    r.json?.advanced === true && r.json?.currentVersion === 3, JSON.stringify(r.json));
+  check('安全版本仍以 JSON 数字返回（非字符串）',
+    typeof r.json?.currentVersion === 'number' && typeof r.json?.receivedVersion === 'number');
+
+  r = await api('POST', '/v1/layers/bigadj/recovery', { admin: true, rawBody: `{"version":${U64_OVERFLOW}}` });
+  check('已有图层上的越界值同样 400', r.status === 400 && r.json?.error?.code === 'INVALID_REQUEST');
+  r = await recoveryRaw('bigadj', V3);
+  check('越界上报未改变已有图层水位（重复 V3 仍 advanced=false）',
+    r.json?.advanced === false && r.json?.currentVersion === V3);
+
+  // —— 7e SIGKILL 重启后：交还仍按凭据中保存的领取时版本判断能否立即再领 ——
+  r = await recoveryRaw('bigrestart', U64_MAX_MINUS_1);
+  check('bigrestart 上报 MAX-1', r.json?.advanced === true && r.json?.currentVersion === U64_MAX_MINUS_1);
+  r = await publish(PUBLISHERS[0], 'bigrestart', { tag: 'BIGR' });
+  r = await claim(VALIDATOR, 'bigrestart');
+  check('validator 领取 BIGR（快照 MAX-1，凭据将跨重启）', r.json?.recoveryVersionAtClaim === U64_MAX_MINUS_1);
+  const vBIGR = r.json.credential;
+  const vBIGRExp = r.json.expiresAt;
+
+  info('发送 SIGKILL 强制结束服务进程（大版本场景）...');
+  await killServer(server, 'SIGKILL');
+  currentServer = null;
+  await sleep(500);
+  info('以同一 SQLite 数据文件重启服务 ...');
+  server = await startServer();
+  BASE = `http://127.0.0.1:${server.port}`;
+
+  r = await snapshot();
+  check('重启后大版本水位精确保持（bigadj=…995 / bigmax / bigrestart=MAX-1 均为字符串）',
+    r.json?.recovery?.some((x) => x.layer === 'bigadj' && x.version === V3)
+      && r.json?.recovery?.some((x) => x.layer === 'bigmax' && x.version === U64_MAX)
+      && r.json?.recovery?.some((x) => x.layer === 'bigrestart' && x.version === U64_MAX_MINUS_1),
+    JSON.stringify(r.json?.recovery));
+
+  r = await recoveryRaw('bigrestart', U64_MAX);
+  check('重启后上报相邻大版本 MAX（MAX-1 → MAX）推进成功',
+    r.json?.advanced === true && r.json?.currentVersion === U64_MAX);
+
+  if (Date.now() < vBIGRExp) {
+    r = await returnSuspend(VALIDATOR, vBIGR);
+    assertHttp('重启后交还跨重启签发的凭据', r, 200);
+    check('交还按凭据保存的领取时版本（MAX-1）判断：已有更高版本 → 可立即再领',
+      r.json?.suspension?.baseVersion === U64_MAX_MINUS_1
+        && r.json?.suspension?.currentVersion === U64_MAX
+        && r.json?.suspension?.active === false
+        && r.json?.suspension?.immediatelyReclaimable === true,
+      JSON.stringify(r.json?.suspension));
+  } else {
+    check('跨重启凭据仍在有效期内（时间预算充足）', false, '重启耗时超过 TTL');
+  }
+  r = await claim(VALIDATOR, 'bigrestart');
+  check('validator 立即重领 BIGR（快照 MAX）', r.json?.message?.payload?.tag === 'BIGR' && r.json?.recoveryVersionAtClaim === U64_MAX);
+  r = await ack(VALIDATOR, r.json.credential);
+  check('validator 确认 BIGR', r.status === 200);
+  r = await claim(PREVIEW, 'bigrestart');
+  check('preview 领取 BIGR（快照 MAX）', r.json?.recoveryVersionAtClaim === U64_MAX);
+  const pBIGR = r.json.credential;
+  r = await returnSuspend(PREVIEW, pBIGR);
+  check('preview 在最大版本上暂挂：resumeVersion=null（重启后语义不变）',
+    r.json?.suspension?.active === true && r.json?.suspension?.resumeVersion === null);
+
+  r = await health();
+  check('阶段 7 结束容量为 2（BIGM/BIGR 各有一订阅在最大版本上暂挂，消息按规则留存）',
+    r.json?.capacity?.used === 2, `used=${r.json?.capacity?.used}`);
+
+  // ===== 阶段 8：旧版（v1）数据库迁移 —— 安全数据直接续用 / 可疑版本拒绝升级 =====
+  section('阶段 8 · 旧库（schema v1）迁移：安全版本续用 / 可能已舍入版本拒绝升级');
   await killServer(server, 'SIGTERM');
   currentServer = null;
+
+  const V1_DDL = `
+    CREATE TABLE schema_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+    CREATE TABLE messages (id INTEGER PRIMARY KEY AUTOINCREMENT, layer TEXT NOT NULL, layer_seq INTEGER NOT NULL, payload TEXT NOT NULL, publisher_id TEXT NOT NULL, created_at INTEGER NOT NULL, UNIQUE (layer, layer_seq));
+    CREATE INDEX idx_messages_layer_id ON messages (layer, id);
+    CREATE TABLE layer_recovery (layer TEXT PRIMARY KEY, version INTEGER NOT NULL CHECK (version >= 1), updated_at INTEGER NOT NULL);
+    CREATE TABLE recovery_events (id INTEGER PRIMARY KEY AUTOINCREMENT, layer TEXT NOT NULL, version INTEGER NOT NULL, received_at INTEGER NOT NULL, advanced INTEGER NOT NULL, current_version INTEGER NOT NULL);
+    CREATE INDEX idx_recovery_events_layer_id ON recovery_events (layer, id);
+    CREATE TABLE deliveries (message_id INTEGER NOT NULL REFERENCES messages(id) ON DELETE CASCADE, subscriber_id TEXT NOT NULL, status TEXT NOT NULL CHECK (status IN ('pending','leased','acked')), credential_id INTEGER, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, PRIMARY KEY (message_id, subscriber_id));
+    CREATE INDEX idx_deliveries_sub_status ON deliveries (subscriber_id, status);
+    CREATE TABLE credentials (id INTEGER PRIMARY KEY AUTOINCREMENT, token_hash TEXT NOT NULL UNIQUE, message_id INTEGER NOT NULL REFERENCES messages(id) ON DELETE CASCADE, subscriber_id TEXT NOT NULL, layer TEXT NOT NULL, claim_recovery_version INTEGER NOT NULL DEFAULT 0, issued_at INTEGER NOT NULL, expires_at INTEGER NOT NULL, status TEXT NOT NULL CHECK (status IN ('active','acked','returned','expired','replaced')), closed_at INTEGER);
+    CREATE INDEX idx_credentials_active ON credentials (subscriber_id, layer, status, expires_at);
+    CREATE INDEX idx_credentials_message ON credentials (message_id);
+    CREATE TABLE sub_layer_state (subscriber_id TEXT NOT NULL, layer TEXT NOT NULL, head_message_id INTEGER REFERENCES messages(id) ON DELETE SET NULL, suspend_base_version INTEGER, updated_at INTEGER NOT NULL, PRIMARY KEY (subscriber_id, layer));
+    CREATE INDEX idx_sls_sub_head ON sub_layer_state (subscriber_id, head_message_id);
+    INSERT INTO schema_meta VALUES ('schema_version','1');
+  `;
+  const writeLegacyConfig = (name) => {
+    const p = join(RUN_DIR, `${name}.config.json`);
+    writeFileSync(
+      p,
+      JSON.stringify({
+        host: '127.0.0.1',
+        port: 0,
+        dataFile: join(RUN_DIR, `${name}.db`),
+        credentialTtlMs: TTL_MS,
+        capacity: CAPACITY,
+        sweepIntervalMs: 1000,
+        adminToken: ADMIN_TOKEN,
+        publishers: PUBLISHERS,
+        subscribers: [PREVIEW, VALIDATOR],
+      }),
+      'utf8',
+    );
+    return p;
+  };
+
+  // —— 8a 安全的旧库：未确认消息、在途凭据、安全版本全部直接续用 ——
+  const LEGACY_SAFE = join(RUN_DIR, 'legacy-safe.db');
+  {
+    const db = new Database(LEGACY_SAFE);
+    db.pragma('journal_mode = WAL');
+    db.exec(V1_DDL);
+    const now = Date.now();
+    const insMsg = db.prepare('INSERT INTO messages (layer, layer_seq, payload, publisher_id, created_at) VALUES (?,?,?,?,?)');
+    insMsg.run('legacy', 1, '{"tag":"L1"}', 'legacy-pub', now);
+    insMsg.run('legacy', 2, '{"tag":"L2"}', 'legacy-pub', now);
+    db.prepare('INSERT INTO layer_recovery VALUES (?,?,?)').run('legacy', 2, now);
+    db.prepare('INSERT INTO recovery_events (layer, version, received_at, advanced, current_version) VALUES (?,?,?,?,?)').run('legacy', 1, now, 1, 1);
+    db.prepare('INSERT INTO recovery_events (layer, version, received_at, advanced, current_version) VALUES (?,?,?,?,?)').run('legacy', 2, now, 1, 2);
+    const insDel = db.prepare('INSERT INTO deliveries (message_id, subscriber_id, status, created_at, updated_at) VALUES (?,?,?,?,?)');
+    for (const mid of [1, 2]) for (const sub of [PREVIEW, VALIDATOR]) insDel.run(mid, sub.id, 'pending', now, now);
+    db.prepare('INSERT INTO sub_layer_state VALUES (?,?,?,?,?)').run(PREVIEW.id, 'legacy', 1, null, now);
+    db.prepare('INSERT INTO sub_layer_state VALUES (?,?,?,?,?)').run(VALIDATOR.id, 'legacy', 1, 2, now);
+    // 在途凭据：validator 持有消息 L1 的有效租约（领取时版本快照 2）
+    const inflightHash = createHash('sha256').update('legacy-inflight-token').digest('hex');
+    db.prepare('INSERT INTO credentials (token_hash, message_id, subscriber_id, layer, claim_recovery_version, issued_at, expires_at, status) VALUES (?,?,?,?,?,?,?,?)')
+      .run(inflightHash, 1, VALIDATOR.id, 'legacy', 2, now, now + 3600_000, 'active');
+    db.prepare(`UPDATE deliveries SET status = 'leased', credential_id = 1, updated_at = ? WHERE message_id = 1 AND subscriber_id = ?`).run(now, VALIDATOR.id);
+    db.close();
+  }
+
+  const legacyConfig = writeLegacyConfig('legacy-safe');
+  server = await startServer(legacyConfig, join(RUN_DIR, 'legacy-safe.log'));
+  BASE = `http://127.0.0.1:${server.port}`;
+  info('旧库（v1，含安全版本/未确认消息/在途凭据）启动成功，已自动迁移');
+
+  r = await health();
+  check('旧库未确认消息直接续用：容量 used=2', r.json?.capacity?.used === 2, `used=${r.json?.capacity?.used}`);
+  r = await snapshot();
+  check('旧库安全版本 2 原样续用（JSON 数字）',
+    r.json?.recovery?.some((x) => x.layer === 'legacy' && x.version === 2), JSON.stringify(r.json?.recovery));
+  check('旧库暂挂状态续用：validator/legacy base=2 suspended=true',
+    r.json?.states?.some((s) => s.subscriberId === 'validator' && s.layer === 'legacy' && s.suspendBaseVersion === 2 && s.suspended === true),
+    JSON.stringify(r.json?.states?.filter((s) => s.layer === 'legacy')));
+
+  r = await claim(VALIDATOR, 'legacy');
+  assertHttp('迁移后暂挂判断继续生效（validator 领取被拒）', r, 409, 'LAYER_SUSPENDED');
+  r = await recovery('legacy', 3);
+  check('安全版本区间比较正确：v3 解除旧库遗留暂挂（lifted base=2 为数字）',
+    r.json?.advanced === true && r.json?.lifted?.some((x) => x.subscriberId === 'validator' && x.baseVersion === 2),
+    JSON.stringify(r.json?.lifted));
+
+  r = await claim(VALIDATOR, 'legacy');
+  assertHttp('解挂后领取撞上旧库遗留的在途凭据（OUTSTANDING）', r, 409, 'OUTSTANDING_CREDENTIAL');
+  r = await ack(VALIDATOR, 'legacy-inflight-token');
+  assertHttp('旧库在途凭据直接续用：确认 L1 成功', r, 200);
+  check('确认的是旧库消息 L1', r.json?.messageId === 1 && r.json?.layer === 'legacy');
+
+  r = await claim(VALIDATOR, 'legacy');
+  check('validator 游标推进到 L2', r.json?.message?.payload?.tag === 'L2' && r.json?.recoveryVersionAtClaim === 3);
+  r = await ack(VALIDATOR, r.json.credential);
+  check('validator 确认 L2', r.status === 200);
+  r = await claim(PREVIEW, 'legacy');
+  check('preview 领取旧库消息 L1', r.json?.message?.payload?.tag === 'L1');
+  r = await ack(PREVIEW, r.json.credential);
+  r = await claim(PREVIEW, 'legacy');
+  r = await ack(PREVIEW, r.json.credential);
+  check('旧库消息全部确认后释放容量 used=0', r.json?.released === true && r.json?.capacityUsed === 0, r.text.slice(0, 160));
+  await killServer(server, 'SIGTERM');
+  currentServer = null;
+
+  // —— 8b 含可能已舍入版本的旧库：明确拒绝升级且不改库 ——
+  const UNSAFE_BIG = 9007199254740992; // 2^53：超出安全整数，写入时可能已被舍入
+  const unsafeCases = [
+    ['layer_recovery', (db, now) => db.prepare('INSERT INTO layer_recovery VALUES (?,?,?)').run('risky', UNSAFE_BIG, now)],
+    ['sub_layer_state', (db, now) => db.prepare('INSERT INTO sub_layer_state VALUES (?,?,?,?,?)').run(VALIDATOR.id, 'risky', null, UNSAFE_BIG, now)],
+    ['credentials', (db, now) => {
+      db.prepare('INSERT INTO messages (layer, layer_seq, payload, publisher_id, created_at) VALUES (?,?,?,?,?)').run('risky', 1, '{}', 'legacy-pub', now);
+      db.prepare('INSERT INTO credentials (token_hash, message_id, subscriber_id, layer, claim_recovery_version, issued_at, expires_at, status) VALUES (?,?,?,?,?,?,?,?)')
+        .run('ab'.repeat(32), 1, VALIDATOR.id, 'risky', UNSAFE_BIG, now, now + 3600_000, 'active');
+    }],
+  ];
+  for (const [table, seed] of unsafeCases) {
+    const name = `legacy-unsafe-${table}`;
+    const dbPath = join(RUN_DIR, `${name}.db`);
+    const db = new Database(dbPath);
+    db.pragma('journal_mode = WAL');
+    db.exec(V1_DDL);
+    seed(db, Date.now());
+    db.close();
+
+    const cfg = writeLegacyConfig(name);
+    const logPath = join(RUN_DIR, `${name}.log`);
+    const outcome = await startServerExpectExit(cfg, logPath);
+    check(`旧库 ${table} 含可疑大版本 → 服务拒绝启动（退出码非 0）`,
+      outcome.code !== 0 && outcome.code !== null, `code=${outcome.code} signal=${outcome.signal}`);
+    check(`拒绝原因明确（${table}：可能已舍入、拒绝自动升级）`,
+      outcome.output.includes('拒绝自动升级') && outcome.output.includes(table),
+      outcome.output.split('\n').filter((l) => l.includes('拒绝')).join(' | ').slice(0, 200));
+    const raw = new Database(dbPath, { readonly: true });
+    const v = raw.prepare("SELECT value FROM schema_meta WHERE key='schema_version'").get()?.value;
+    raw.close();
+    check('拒绝升级后数据库保持 v1 原样未被修改', v === '1', `schema_version=${v}`);
+  }
+
+  // ===== 汇总 =====
 
   const elapsed = ((Date.now() - startedAt) / 1000).toFixed(1);
   console.log('');
@@ -721,8 +1101,11 @@ async function main() {
   console.log('   · 凭据有效期与到期重投，确认/交还只接受当前有效凭据');
   console.log('   · 交还即按领取时版本暂挂（仅本订阅×本图层），高版本即时/随后解除');
   console.log('   · 重复/乱序旧通知不能解除相同或更高版本基准的暂挂');
-  console.log('   · 暂挂/恢复/查找均基于游标行与索引，无积压逐条扫描或改写');
-  console.log('   · SIGKILL 重启后发布/确认/暂挂/恢复全部持久生效，未确认消息按原规则处理');
+  console.log('   · 恢复版本按 64 位无符号整数精确处理：相邻大版本可推进解挂、最大版本可上报、');
+  console.log('     基准到顶时 resumeVersion=null、非法/越界值 400 且不改状态、大版本以精确字符串返回');
+  console.log('   · 指定图层与跨图层领取的暂挂判断一致，暂挂/恢复/查找均无积压逐条扫描或改写');
+  console.log('   · SIGKILL 重启后发布/确认/暂挂/恢复（含大版本）全部持久生效，未确认消息按原规则处理');
+  console.log('   · 旧库（v1）安全版本/未确认消息/在途凭据直接续用；可能已舍入的历史版本明确拒绝升级');
   console.log('');
   console.log(`  验证产物保留在: ${RUN_DIR}（verify.config.json / verify.db / server.log）`);
   console.log('  启动正式服务: npm start （配置 config/service.config.json，端口 18080）');

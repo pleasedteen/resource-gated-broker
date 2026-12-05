@@ -18,6 +18,9 @@ import {
   OutstandingClaimError,
   ValidationError,
 } from './errors';
+import { MAX_RECOVERY_VERSION, parseRecoveryVersion, versionToJson } from './version';
+import type { JsonVersion } from './version';
+import { parseJson, stringifyJson } from './json';
 
 export interface MessageView {
   id: number;
@@ -36,8 +39,11 @@ export interface ClaimResult {
   credential?: string;
   expiresAt?: number;
   message?: MessageView;
-  /** 领取瞬间该图层已看到的最高恢复版本（暂挂基准的来源） */
-  recoveryVersionAtClaim?: number;
+  /**
+   * 领取瞬间该图层已看到的最高恢复版本（暂挂基准的来源）。
+   * 安全整数范围内为 JSON 数字，更大时为精确十进制字符串。
+   */
+  recoveryVersionAtClaim?: JsonVersion;
 }
 
 export interface AckResult {
@@ -56,10 +62,11 @@ export interface ReturnResult {
   messageId: number;
   layer: string;
   suspension: {
-    baseVersion: number;
-    currentVersion: number;
+    baseVersion: JsonVersion;
+    currentVersion: JsonVersion;
     active: boolean;
-    resumeVersion: number;
+    /** 解除暂挂所需的最低恢复版本；基准已达 u64 最大值时为 null（不存在更高版本） */
+    resumeVersion: JsonVersion | null;
     /** 交还时已有更高恢复版本：交还的消息可立即重领 */
     immediatelyReclaimable: boolean;
   };
@@ -70,10 +77,10 @@ export interface ReturnResult {
 export interface RecoveryResult {
   ok: true;
   layer: string;
-  receivedVersion: number;
-  currentVersion: number;
+  receivedVersion: JsonVersion;
+  currentVersion: JsonVersion;
   advanced: boolean;
-  lifted: Array<{ subscriberId: string; baseVersion: number }>;
+  lifted: Array<{ subscriberId: string; baseVersion: JsonVersion }>;
 }
 
 interface MessageRow {
@@ -91,7 +98,8 @@ interface CredentialRow {
   message_id: number;
   subscriber_id: string;
   layer: string;
-  claim_recovery_version: number;
+  /** 领取时恢复版本快照（十进制 TEXT，精确 u64） */
+  claim_recovery_version: string;
   issued_at: number;
   expires_at: number;
   status: 'active' | 'acked' | 'returned' | 'expired' | 'replaced';
@@ -102,7 +110,8 @@ interface StateRow {
   subscriber_id: string;
   layer: string;
   head_message_id: number | null;
-  suspend_base_version: number | null;
+  /** 暂挂基准版本（十进制 TEXT，精确 u64）；null 表示未暂挂 */
+  suspend_base_version: string | null;
   updated_at: number;
 }
 
@@ -197,7 +206,7 @@ export class LayerChangeStore {
           `INSERT INTO messages (layer, layer_seq, payload, publisher_id, created_at)
            VALUES (?, ?, ?, ?, ?)`,
         )
-        .run(layer, layerSeq, JSON.stringify(input.payload ?? null), input.publisherId, now);
+        .run(layer, layerSeq, stringifyJson(input.payload ?? null, 0), input.publisherId, now);
       const id = Number(inserted.lastInsertRowid);
 
       // 为固定名单中的每个订阅建立投递行与 (订阅,图层) 游标行。
@@ -245,13 +254,8 @@ export class LayerChangeStore {
         }
 
         const currentVersion = this.currentRecoveryVersion(normalized);
-        if (state.suspend_base_version != null && currentVersion <= state.suspend_base_version) {
-          throw new LayerSuspendedError(
-            normalized,
-            state.suspend_base_version,
-            currentVersion,
-            state.suspend_base_version + 1,
-          );
+        if (state.suspend_base_version != null && currentVersion <= BigInt(state.suspend_base_version)) {
+          throw new LayerSuspendedError(normalized, BigInt(state.suspend_base_version), currentVersion);
         }
 
         const active = this.findActiveCredential(state.head_message_id, subscriberId, now);
@@ -267,6 +271,8 @@ export class LayerChangeStore {
 
       // 不指定图层：在所有 (订阅,图层) 游标行中挑出“可领”的最小全局接收序队首。
       // 全部条件走主键/索引与游标指针，不扫描任何图层的逐条积压。
+      // 暂挂判定与指定图层路径同一条规则：当前恢复版本 > 暂挂基准 才可领
+      // （u64cmp 对十进制 TEXT 版本做精确数值比较，与 JS 侧 BigInt 比较语义一致）。
       const pick = this.db
         .prepare(
           `SELECT s.subscriber_id, s.layer, s.head_message_id, s.suspend_base_version, s.updated_at,
@@ -276,7 +282,7 @@ export class LayerChangeStore {
              LEFT JOIN layer_recovery lr ON lr.layer = s.layer
             WHERE s.subscriber_id = ?
               AND s.head_message_id IS NOT NULL
-              AND (s.suspend_base_version IS NULL OR COALESCE(lr.version, 0) > s.suspend_base_version)
+              AND (s.suspend_base_version IS NULL OR u64cmp(COALESCE(lr.version, '0'), s.suspend_base_version) > 0)
               AND NOT EXISTS (
                 SELECT 1 FROM credentials c
                  WHERE c.message_id = s.head_message_id
@@ -356,8 +362,8 @@ export class LayerChangeStore {
       const now = this.now();
       const cred = this.resolveValidCredential(subscriberId, rawCredential, now);
 
-      // 暂挂基准以“领取时看到的恢复版本”为准（凭据上的快照）
-      const baseVersion = cred.claim_recovery_version;
+      // 暂挂基准以“领取时看到的恢复版本”为准（凭据上的快照，精确 u64）
+      const baseVersion = BigInt(cred.claim_recovery_version);
       const currentVersion = this.currentRecoveryVersion(cred.layer);
 
       this.db
@@ -380,19 +386,21 @@ export class LayerChangeStore {
              suspend_base_version = excluded.suspend_base_version,
              updated_at = excluded.updated_at`,
         )
-        .run(subscriberId, cred.layer, cred.message_id, baseVersion, now);
+        .run(subscriberId, cred.layer, cred.message_id, baseVersion.toString(10), now);
 
       const active = currentVersion <= baseVersion;
+      // 基准已到 u64 顶时不存在更高版本：resumeVersion 明确为 null
+      const resume = baseVersion < MAX_RECOVERY_VERSION ? baseVersion + 1n : null;
       return {
         ok: true,
         returned: true,
         messageId: cred.message_id,
         layer: cred.layer,
         suspension: {
-          baseVersion,
-          currentVersion,
+          baseVersion: versionToJson(baseVersion),
+          currentVersion: versionToJson(currentVersion),
           active,
-          resumeVersion: baseVersion + 1,
+          resumeVersion: resume === null ? null : versionToJson(resume),
           immediatelyReclaimable: currentVersion > baseVersion,
         },
         capacityUsed: this.capacityUsed(),
@@ -405,51 +413,69 @@ export class LayerChangeStore {
 
   reportRecovery(layerInput: unknown, versionInput: unknown): RecoveryResult {
     const layer = normalizeLayer(layerInput);
-    if (typeof versionInput !== 'number' || !Number.isInteger(versionInput) || versionInput < 1) {
-      throw new ValidationError('version 必须是 >= 1 的整数版本号');
+    // 版本必须是正的 64 位无符号 JSON 整数（1 .. 2^64-1）。
+    // 校验在任何状态变更之前完成：非法或越界值只报请求错误，不写任何行。
+    const version = parseRecoveryVersion(versionInput);
+    if (version === null) {
+      throw new ValidationError('version 必须是正的 64 位无符号整数（1 .. 18446744073709551615 的 JSON 整数）', {
+        maxVersion: MAX_RECOVERY_VERSION.toString(10),
+      });
     }
-    const version = versionInput;
+    const versionText = version.toString(10);
 
     return this.db.transaction((): RecoveryResult => {
       const now = this.now();
       const previous = this.currentRecoveryVersion(layer);
       const advanced = version > previous;
-      const current = Math.max(previous, version);
+      const current = advanced ? version : previous;
+      const currentText = current.toString(10);
 
       // 单调推进：重复通知与乱序到达的旧通知不会把当前版本回退
       this.db
         .prepare(
           `INSERT INTO layer_recovery (layer, version, updated_at) VALUES (?, ?, ?)
            ON CONFLICT (layer) DO UPDATE SET
-             version = MAX(layer_recovery.version, excluded.version),
+             version = excluded.version,
              updated_at = excluded.updated_at`,
         )
-        .run(layer, version, now);
+        .run(layer, currentText, now);
 
       this.db
         .prepare(
           `INSERT INTO recovery_events (layer, version, received_at, advanced, current_version)
            VALUES (?, ?, ?, ?, ?)`,
         )
-        .run(layer, version, now, advanced ? 1 : 0, current);
+        .run(layer, versionText, now, advanced ? 1 : 0, currentText);
 
       // 只报告“本次通知新解除”的暂挂：基准版本落在 [previous, version) 区间。
       // 不更新 sub_layer_state —— 解除由版本比较自然生效，避免逐条改写积压状态。
       const lifted = advanced
-        ? (this.db
-            .prepare(
-              `SELECT subscriber_id AS subscriberId, suspend_base_version AS baseVersion
-                 FROM sub_layer_state
-                WHERE layer = ?
-                  AND suspend_base_version IS NOT NULL
-                  AND suspend_base_version >= ?
-                  AND suspend_base_version < ?
-                ORDER BY subscriber_id`,
-            )
-            .all(layer, previous, version) as Array<{ subscriberId: string; baseVersion: number }>)
+        ? (
+            this.db
+              .prepare(
+                `SELECT subscriber_id AS subscriberId, suspend_base_version AS baseVersion
+                   FROM sub_layer_state
+                  WHERE layer = ?
+                    AND suspend_base_version IS NOT NULL
+                    AND u64cmp(suspend_base_version, ?) >= 0
+                    AND u64cmp(suspend_base_version, ?) < 0
+                  ORDER BY subscriber_id`,
+              )
+              .all(layer, previous.toString(10), versionText) as Array<{
+              subscriberId: string;
+              baseVersion: string;
+            }>
+          ).map((x) => ({ subscriberId: x.subscriberId, baseVersion: versionToJson(BigInt(x.baseVersion)) }))
         : [];
 
-      return { ok: true, layer, receivedVersion: version, currentVersion: current, advanced, lifted };
+      return {
+        ok: true,
+        layer,
+        receivedVersion: versionToJson(version),
+        currentVersion: versionToJson(current),
+        advanced,
+        lifted,
+      };
     })();
   }
 
@@ -475,28 +501,28 @@ export class LayerChangeStore {
       .all(this.now(), subscriberId) as Array<{
       layer: string;
       head_message_id: number | null;
-      suspend_base_version: number | null;
+      suspend_base_version: string | null;
       updated_at: number;
       head_layer_seq: number | null;
       active_expires_at: number | null;
     }>;
 
     const recovery = new Map(
-      (this.db.prepare('SELECT layer, version FROM layer_recovery').all() as Array<{ layer: string; version: number }>).map(
-        (r) => [r.layer, r.version],
+      (this.db.prepare('SELECT layer, version FROM layer_recovery').all() as Array<{ layer: string; version: string }>).map(
+        (r) => [r.layer, BigInt(r.version)],
       ),
     );
 
     return rows.map((r) => {
-      const cur = recovery.get(r.layer) ?? 0;
-      const suspended = r.suspend_base_version != null && cur <= r.suspend_base_version;
+      const cur = recovery.get(r.layer) ?? 0n;
+      const suspended = r.suspend_base_version != null && cur <= BigInt(r.suspend_base_version);
       return {
         layer: r.layer,
         headMessageId: r.head_message_id,
         headLayerSeq: r.head_layer_seq,
         activeCredentialExpiresAt: r.active_expires_at,
-        suspendBaseVersion: r.suspend_base_version,
-        currentRecoveryVersion: cur,
+        suspendBaseVersion: r.suspend_base_version == null ? null : versionToJson(BigInt(r.suspend_base_version)),
+        currentRecoveryVersion: versionToJson(cur),
         suspended,
       };
     });
@@ -504,10 +530,15 @@ export class LayerChangeStore {
 
   adminSnapshot() {
     const now = this.now();
-    const recoveryRows = this.db
+    const rawRecovery = this.db
       .prepare('SELECT layer, version, updated_at FROM layer_recovery ORDER BY layer')
-      .all() as Array<{ layer: string; version: number; updated_at: number }>;
-    const recovery = new Map(recoveryRows.map((r) => [r.layer, r.version]));
+      .all() as Array<{ layer: string; version: string; updated_at: number }>;
+    const recoveryRows = rawRecovery.map((r) => ({
+      layer: r.layer,
+      version: versionToJson(BigInt(r.version)),
+      updated_at: r.updated_at,
+    }));
+    const recovery = new Map(rawRecovery.map((r) => [r.layer, BigInt(r.version)]));
 
     const states = this.db
       .prepare(
@@ -528,7 +559,7 @@ export class LayerChangeStore {
       subscriber_id: string;
       layer: string;
       head_message_id: number | null;
-      suspend_base_version: number | null;
+      suspend_base_version: string | null;
       updated_at: number;
       head_layer_seq: number | null;
       active_expires_at: number | null;
@@ -547,16 +578,16 @@ export class LayerChangeStore {
       expiredActiveCredentials: expiredActive,
       recovery: recoveryRows,
       states: states.map((s) => {
-        const cur = recovery.get(s.layer) ?? 0;
+        const cur = recovery.get(s.layer) ?? 0n;
         return {
           subscriberId: s.subscriber_id,
           layer: s.layer,
           headMessageId: s.head_message_id,
           headLayerSeq: s.head_layer_seq,
           activeCredentialExpiresAt: s.active_expires_at,
-          suspendBaseVersion: s.suspend_base_version,
-          currentRecoveryVersion: cur,
-          suspended: s.suspend_base_version != null && cur <= s.suspend_base_version,
+          suspendBaseVersion: s.suspend_base_version == null ? null : versionToJson(BigInt(s.suspend_base_version)),
+          currentRecoveryVersion: versionToJson(cur),
+          suspended: s.suspend_base_version != null && cur <= BigInt(s.suspend_base_version),
           updatedAt: s.updated_at,
         };
       }),
@@ -586,11 +617,12 @@ export class LayerChangeStore {
       .get(subscriberId, layer) as StateRow | undefined;
   }
 
-  private currentRecoveryVersion(layer: string): number {
+  /** 该图层当前最高恢复版本（精确 u64；无通知时为 0） */
+  private currentRecoveryVersion(layer: string): bigint {
     const row = this.db.prepare(`SELECT version FROM layer_recovery WHERE layer = ?`).get(layer) as
-      | { version: number }
+      | { version: string }
       | undefined;
-    return row ? row.version : 0;
+    return row ? BigInt(row.version) : 0n;
   }
 
   private findActiveCredential(messageId: number, subscriberId: string, now: number): CredentialRow | undefined {
@@ -674,7 +706,7 @@ export class LayerChangeStore {
           msg.id,
           subscriberId,
           msg.layer,
-          claimRecoveryVersion,
+          claimRecoveryVersion.toString(10),
           now,
           expiresAt,
         );
@@ -698,7 +730,7 @@ export class LayerChangeStore {
       credential: rawToken,
       expiresAt,
       message: toMessageView(msg),
-      recoveryVersionAtClaim: claimRecoveryVersion,
+      recoveryVersionAtClaim: versionToJson(claimRecoveryVersion),
     };
   }
 }
@@ -706,7 +738,8 @@ export class LayerChangeStore {
 export function toMessageView(row: MessageRow): MessageView {
   let payload: unknown = null;
   try {
-    payload = JSON.parse(row.payload);
+    // 与写入端 stringifyJson 对应：大整数字面量还原为 BigInt，精度不丢
+    payload = parseJson(row.payload);
   } catch {
     payload = row.payload;
   }

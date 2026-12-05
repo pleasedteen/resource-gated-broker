@@ -2,6 +2,8 @@
  * 带 HTTP 状态码与稳定错误码的领域错误。
  * 错误码同时供验证脚本与调用方做程序化判断。
  */
+import { MAX_RECOVERY_VERSION, versionToJson } from './version';
+
 export class ApiError extends Error {
   readonly status: number;
   readonly code: string;
@@ -58,12 +60,27 @@ export class OutstandingClaimError extends ApiError {
 }
 
 export class LayerSuspendedError extends ApiError {
-  constructor(layer: string, baseVersion: number, currentVersion: number, resumeVersion: number) {
+  /**
+   * @param baseVersion 暂挂基准版本（精确 u64，BigInt）
+   * @param currentVersion 当前恢复版本（精确 u64，BigInt）
+   */
+  constructor(layer: string, baseVersion: bigint, currentVersion: bigint) {
+    // 基准已到 u64 顶时不存在更高版本：resumeVersion 明确为 null
+    const resume = baseVersion < MAX_RECOVERY_VERSION ? baseVersion + 1n : null;
+    const hint =
+      resume === null
+        ? '基准版本已是 64 位无符号整数最大值，不存在更高版本，暂挂无法通过恢复通知解除'
+        : `收到版本不低于 ${resume.toString(10)} 的恢复通知后解除`;
     super(
       409,
       'LAYER_SUSPENDED',
-      `订阅在图层 ${layer} 上的暂挂仍有效（暂挂基准版本 ${baseVersion}，当前恢复版本 ${currentVersion}）；收到版本不低于 ${resumeVersion} 的恢复通知后解除`,
-      { layer, suspendBaseVersion: baseVersion, currentVersion, resumeVersion },
+      `订阅在图层 ${layer} 上的暂挂仍有效（暂挂基准版本 ${baseVersion.toString(10)}，当前恢复版本 ${currentVersion.toString(10)}）；${hint}`,
+      {
+        layer,
+        suspendBaseVersion: versionToJson(baseVersion),
+        currentVersion: versionToJson(currentVersion),
+        resumeVersion: resume === null ? null : versionToJson(resume),
+      },
     );
   }
 }

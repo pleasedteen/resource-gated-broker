@@ -10,6 +10,7 @@ import http from 'node:http';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import type { ServiceConfig } from './config';
 import { ApiError, AuthError, NotFoundError, ValidationError } from './errors';
+import { JsonSyntaxError, parseJson, stringifyJson } from './json';
 import type { LayerChangeStore } from './store';
 import type { Logger } from './logger';
 
@@ -32,7 +33,8 @@ function headerString(req: IncomingMessage, name: string): string | undefined {
 }
 
 function sendJson(res: ServerResponse, status: number, payload: unknown): void {
-  const body = JSON.stringify(payload, null, 2);
+  // stringifyJson 支持 BigInt（输出原始数字字面量），其余与 JSON.stringify(.., 2) 一致
+  const body = stringifyJson(payload, 2);
   res.writeHead(status, {
     'content-type': 'application/json; charset=utf-8',
     'content-length': Buffer.byteLength(body),
@@ -64,9 +66,15 @@ function readJsonBody(req: IncomingMessage): Promise<any> {
       const text = Buffer.concat(chunks).toString('utf8');
       if (text.trim().length === 0) return resolve({});
       try {
-        resolve(JSON.parse(text));
-      } catch {
-        reject(new ValidationError('请求体不是合法 JSON'));
+        // 精确解析：超出安全整数范围的整数字面量（如 64 位恢复版本）解析为 BigInt，
+        // 不会像 JSON.parse 那样静默舍入
+        resolve(parseJson(text));
+      } catch (err) {
+        if (err instanceof JsonSyntaxError) {
+          reject(new ValidationError('请求体不是合法 JSON', { reason: err.message }));
+        } else {
+          reject(err);
+        }
       }
     });
     req.on('error', (err) => {

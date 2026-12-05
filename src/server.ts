@@ -90,4 +90,10 @@ function main(): void {
   });
 }
 
-main();
+try {
+  main();
+} catch (err) {
+  // 启动失败（如数据库含可能已舍入的历史版本而拒绝升级）：明确报错并以非 0 退出
+  consoleLogger.error('服务启动失败', { error: (err as Error).message });
+  process.exit(1);
+}
