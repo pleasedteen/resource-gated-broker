@@ -107,7 +107,33 @@ curl -s -X POST "$B/v1/ack" -H 'Content-Type: application/json' \
   -H 'X-Subscriber-Id: validator' -H "X-Subscriber-Token: $VAL_TOKEN" \
   -d "{\"credential\":\"$(echo "$C" | jqget credential)\"}" | node -e "let s='';process.stdin.on('data',d=>s+=d).on('end',()=>{const j=JSON.parse(s);console.log('  validator 确认第2条: released='+j.released+' used='+j.capacityUsed)})"
 
-hr "7. 最终容量"
+hr "7. 长轮询领取：先挂起等待（5s 上限），再由发布事件及时唤醒"
+echo "  终端不发起反复轮询，请求会在服务端等待；随后一条发布应让它很快返回："
+( curl -s --max-time 8 -X POST "$B/v1/subscriptions/preview/claim" -H 'Content-Type: application/json' \
+  -H "X-Subscriber-Token: $PREV_TOKEN" \
+  -d "{\"layer\":\"$LAYER-wait\",\"waitTimeoutMs\":5000}" > /tmp/demo-longpoll.json ) &
+LPID=$!
+sleep 1
+echo "  -> 发布一条 $LAYER-wait 消息以唤醒等待 ..."
+curl -s -X POST "$B/v1/publish" -H 'Content-Type: application/json' \
+  -H "X-Publisher-Id: $PUB_ID" -H "X-Publisher-Token: $PUB_TOKEN" \
+  -d "{\"layer\":\"$LAYER-wait\",\"payload\":{\"tile\":\"demo-wait-001\",\"action\":\"upsert\"}}" >/dev/null
+wait $LPID
+node -e "const j=require('/tmp/demo-longpoll.json');console.log('  长轮询返回: claimed='+j.claimed+' layerSeq='+(j.message?.layerSeq ?? '-')+' tile='+(j.message?.payload?.tile ?? '-'))"
+echo "  （无事件时等到 5s 上限，会返回与即时领取相同的 claimed:false 结果）"
+# 清理这条演示消息：preview 已持有凭据，两个订阅各自确认后释放容量
+WAIT_CRED=$(node -e "console.log(require('/tmp/demo-longpoll.json').credential||'')")
+[ -n "$WAIT_CRED" ] && curl -s -X POST "$B/v1/ack" -H 'Content-Type: application/json' \
+  -H "X-Subscriber-Id: preview" -H "X-Subscriber-Token: $PREV_TOKEN" \
+  -d "{\"credential\":\"$WAIT_CRED\"}" >/dev/null
+VC=$(curl -s -X POST "$B/v1/subscriptions/validator/claim" -H 'Content-Type: application/json' \
+  -H "X-Subscriber-Token: $VAL_TOKEN" -d "{\"layer\":\"$LAYER-wait\"}")
+curl -s -X POST "$B/v1/ack" -H 'Content-Type: application/json' \
+  -H "X-Subscriber-Id: validator" -H "X-Subscriber-Token: $VAL_TOKEN" \
+  -d "{\"credential\":\"$(echo "$VC" | jqget credential)\"}" >/dev/null
+rm -f /tmp/demo-longpoll.json
+
+hr "8. 最终容量"
 curl -s "$B/health" | node -e "let s='';process.stdin.on('data',d=>s+=d).on('end',()=>{const j=JSON.parse(s);console.log('  capacity used='+j.capacity.used+' / limit='+j.capacity.limit+'（演示消息已全部释放）')})"
 echo
 echo "演示完成。完整断言式验证（并发/过期重投/暂挂版本/SIGKILL 重启等）请运行: npm run verify"

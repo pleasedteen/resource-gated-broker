@@ -8,6 +8,7 @@
 import { loadConfig, resolveConfigPath } from './config';
 import { openDatabase } from './db';
 import { LayerChangeStore } from './store';
+import { ClaimWaiterManager } from './waits';
 import { createApp } from './http';
 import { consoleLogger } from './logger';
 
@@ -16,10 +17,21 @@ function main(): void {
   const config = loadConfig(configPath);
 
   const db = openDatabase(config.dataFile);
-  const store = new LayerChangeStore(db, config);
   const log = consoleLogger;
 
-  const server = createApp(config, store, log);
+  // 长轮询等待登记表（纯内存）：领域事务提交后按精确范围唤醒相关等待，
+  // 不轮询数据库、不被无关变更触发，工作量只与当前等待连接数相关。
+  const waits = new ClaimWaiterManager(log);
+  const store = new LayerChangeStore(db, config, undefined, {
+    onPublished: (layer) => waits.wakeLayer(layer),
+    onAcked: (subscriberId, layer) => waits.wakeSubscriberLayer(subscriberId, layer),
+    onReturned: (subscriberId, layer, immediatelyReclaimable) => {
+      if (immediatelyReclaimable) waits.wakeSubscriberLayer(subscriberId, layer);
+    },
+    onRecoveryAdvanced: (layer) => waits.wakeLayer(layer),
+  });
+
+  const server = createApp(config, store, log, waits);
 
   server.on('error', (err) => {
     log.error('HTTP 服务器错误', { error: (err as Error).message, stack: (err as Error).stack });
@@ -60,6 +72,8 @@ function main(): void {
     shuttingDown = true;
     log.info(`收到 ${signal} 信号，开始优雅关闭`);
     clearInterval(sweeper);
+    // 立即取消全部长轮询等待，避免悬挂连接拖住 server.close
+    waits.cancelAll();
     server.close(() => {
       try {
         store.close();

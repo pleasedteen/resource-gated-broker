@@ -9,6 +9,8 @@ TypeScript + Node.js 实现，持久化使用 SQLite（`better-sqlite3`，WAL + 
 - 每个订阅**独立消费服务接收的全部变更**，订阅之间互不阻塞。
 - 同一图层严格按**服务接收顺序**投递；同一订阅在同一图层上，**确认上一条后才能领下一条**。
 - 领取返回**有时效的凭据**；凭据到期未确认，消息可被重新领取（重投）。
+- 领取支持**可选长轮询等待**（`waitTimeoutMs`）：未指定时即时返回；等待期间沿用全部领取规则，
+  发布 / 确认 / 交还 / 更高恢复版本 / 凭据到期都会及时唤醒相关等待，空等不轮询数据库、连接断开即取消。
 - **确认**与**交还并暂挂图层**都只接受当前有效的凭据。
 - 交还即把该订阅在该图层上**暂挂**；暂挂只影响「发起操作的订阅 × 对应图层」。
 - 资源管理程序按图层发送**版本递增**的恢复通知；暂挂以**领取时看到的恢复版本**为基准：
@@ -57,6 +59,16 @@ npm run verify
 > 脚本中凭据 TTL 配置为 8 秒（仅用于确定性验证过期路径，含一次 8.4s 等待），
 > 所以整套验证约 10–15 秒；在慢机器上也远低于 80 秒。
 > 验证产物（配置、`verify.db`、`server.log`）保留在 `.verify-run/`，可随时检查。
+
+### 长轮询领取专项验证（约 10 秒）
+
+```bash
+npm run verify:wait
+```
+
+独立配置（`.verify-wait-run/`，TTL 800ms）启动真实服务，专项断言长轮询语义：
+**并发等待被发布 / 确认 / 交还 / 恢复事件及时唤醒、凭据自然到期即时重投（不等后台清扫）、
+连接断开与服务关闭立即取消等待、无关变更与重复/旧恢复通知不触发重查、超时返回原有状态码与结果**。
 
 也可以用 curl 走一遍交互式演示（先启动服务，见下一节）：
 
@@ -188,6 +200,31 @@ curl -s -X POST http://127.0.0.1:18080/v1/subscriptions/preview/claim \
   -d '{}'
 ```
 
+**可选长轮询等待**：请求体带 `waitTimeoutMs`（1～600000 的整数毫秒）时，若当前没有可领消息，
+请求会挂起等待，而不是让预览 / 校验程序反复轮询：
+
+```bash
+curl -s -X POST http://127.0.0.1:18080/v1/subscriptions/preview/claim \
+  -H 'Content-Type: application/json' \
+  -H 'X-Subscriber-Token: local-preview-token' \
+  -d '{"layer":"road","waitTimeoutMs":30000}'
+```
+
+- **未指定 / 为 null**：完全保持原有即时返回语义（空队列立即 `claimed:false`）。
+- **等待期间沿用现有全部领取规则**：顺序闸门、同图层确认闸门、暂挂版本判定、凭据有效期一律不变；
+  等待只是把“客户端反复重试同一条请求”变成服务端在事件发生时替它重放一次领取。
+- **超时仍无消息**：到点后重新执行一次原有领取逻辑，返回**与即时调用完全相同的状态码和结果**
+  （`200 claimed:false` 的 `NO_PENDING` / `NO_CLAIMABLE`，或 `409 OUTSTANDING_CREDENTIAL` / `LAYER_SUSPENDED`）。
+- 这些事件会让相关等待**及时**继续领取（事件驱动，不轮询数据库）：
+  - 发布到对应图层（指定图层等待 / 全部跨图层等待）；
+  - 同订阅确认后游标推进、交还时已有更高恢复版本而可立即重领；
+  - 更高恢复版本到达、暂挂解除（重复 / 乱序旧通知不推进版本，因此**不会**唤醒）；
+  - 队首凭据**自然到期**：按凭据 `expiresAt` 挂到期定时器，到点即重投队首，无需等后台清扫。
+- **无关变更不触发重查**：唤醒按 `(订阅, 图层)` / 订阅跨图层 / 图层广播三个精确范围索引，
+  别的订阅、别的图层上的活动不会唤醒本等待。
+- **额外工作量只与当前并发等待连接数相关**，不随空闲历史图层数增长；每个等待至多持有两个定时器。
+- **连接断开即取消领取**：客户端中止请求或服务关闭时，等待登记与定时器立即清理、连接释放。
+
 有消息时 `200`：
 
 ```json
@@ -303,7 +340,7 @@ curl -s http://127.0.0.1:18080/v1/admin/snapshot \
 
 | HTTP | code | 含义 |
 | --- | --- | --- |
-| 400 | `INVALID_REQUEST` | JSON 非法 / 字段类型错误 / layer 为空或过长 / version 非正整数 |
+| 400 | `INVALID_REQUEST` | JSON 非法 / 字段类型错误 / layer 为空或过长 / version 非正整数 / waitTimeoutMs 非 1~600000 的整数 |
 | 401 | `UNAUTHORIZED` | 发布 / 订阅 / 管理令牌缺失或不匹配 |
 | 401 | `INVALID_CREDENTIAL` | 领取凭据不存在或不属于该订阅 |
 | 409 | `CAPACITY_FULL` | 容量已满，拒绝新发布 |
@@ -351,7 +388,7 @@ curl -s http://127.0.0.1:18080/v1/admin/snapshot \
 
 ```
 /workspace
-├── package.json            # 脚本：build / start / verify / demo / test
+├── package.json            # 脚本：build / start / verify / verify:wait / demo / test
 ├── tsconfig.json
 ├── config/
 │   └── service.config.json   # 启动配置：固定订阅名单、容量、TTL、各类令牌
@@ -360,14 +397,17 @@ curl -s http://127.0.0.1:18080/v1/admin/snapshot \
 │   ├── errors.ts          # ApiError 与稳定错误码
 │   ├── db.ts               # SQLite 连接 PRAGMA 与 schema / 索引
 │   ├── store.ts            # 全部领域逻辑与事务（发布/领取/确认/交还暂挂/恢复/快照）
+│   ├── waits.ts            # 长轮询等待登记表：事件驱动唤醒，不轮询数据库
 │   ├── http.ts             # node:http 路由、JSON 体解析、鉴权与错误响应
 │   ├── logger.ts           # 结构化控制台日志
 │   └── server.ts           # 入口：启动、就绪信号、过期清扫、优雅关闭
 ├── scripts/
 │   ├── verify.mjs          # 一条命令的端到端断言验证（120+ 项，含 SIGKILL 重启）
+│   ├── verify-wait.mjs     # 长轮询专项验证（并发等待 / 到期重投 / 断开取消）
 │   └── demo-curl.sh        # 对运行中服务的 curl 交互式演示
 ├── data/                   # 默认 SQLite 数据目录（.gitkeep；db 文件被 gitignore）
-└── .verify-run/            # verify 生成的独立配置/数据库/日志（gitignore）
+├── .verify-run/            # verify 生成的独立配置/数据库/日志（gitignore）
+└── .verify-wait-run/       # verify:wait 生成的独立配置/数据库/日志（gitignore）
 ```
 
 ---
@@ -378,6 +418,7 @@ curl -s http://127.0.0.1:18080/v1/admin/snapshot \
 npm run typecheck     # 仅类型检查
 npm run build         # 编译 TypeScript
 npm run verify        # 构建 + 一键端到端验证（推荐的验收命令）
+npm run verify:wait   # 构建 + 长轮询专项验证（并发等待 / 到期重投 / 断开取消）
 npm start             # 用 config/service.config.json 启动正式服务
 bash scripts/demo-curl.sh   # 对已启动服务跑一遍可读 curl 演示
 
@@ -399,3 +440,7 @@ node dist/server.js --config my.config.json
 - **过期判定惰性 + 后台清扫**：即使清扫器未运行，领取 / 确认时也会按 `expires_at` 正确判定。
 - **容量口径**：容量统计「尚未被全部固定订阅确认」的消息数；消息在最后一个订阅确认的事务中删除，
   因此容量释放是即时且准确的。
+- **长轮询是纯内存的事件登记表，不落库**：`waits.ts` 只保存当前在等的请求（断开即清理、重启即清空），
+  按 `(订阅,图层)`、订阅跨图层、图层广播三个精确范围建索引；领域事务提交后才触发唤醒，
+  被唤醒的请求重放一次原有领取事务。空等不访问数据库，工作量只随并发等待数增长，
+  不随空闲历史图层数增长；凭据到期用每个等待自己的定时器驱动，不依赖后台清扫节拍。

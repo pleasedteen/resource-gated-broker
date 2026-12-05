@@ -129,11 +129,23 @@ export function normalizeLayer(layer: unknown): string {
   return trimmed;
 }
 
+export interface StoreEventHooks {
+  /** 新消息发布成功（事务已提交）：唤醒该图层上的等待领取 */
+  onPublished?: (layer: string) => void;
+  /** 某订阅确认了某图层队首（游标已推进）：该订阅的下一条变为可领 */
+  onAcked?: (subscriberId: string, layer: string) => void;
+  /** 某订阅交还消息：暂挂立即失效时该队首可重领，否则等待更高恢复版本 */
+  onReturned?: (subscriberId: string, layer: string, immediatelyReclaimable: boolean) => void;
+  /** 恢复版本推进（重复 / 乱序旧通知不触发）：可能解除该图层上的暂挂 */
+  onRecoveryAdvanced?: (layer: string) => void;
+}
+
 export class LayerChangeStore {
   constructor(
     private readonly db: DB,
     private readonly config: ServiceConfig,
     private readonly now: () => number = () => Date.now(),
+    private readonly hooks: StoreEventHooks = {},
   ) {}
 
   // ---------- 认证（固定名单来自启动配置） ----------
@@ -180,7 +192,7 @@ export class LayerChangeStore {
 
   publish(input: { layer: unknown; payload: unknown; publisherId: string }): MessageView {
     const layer = normalizeLayer(input.layer);
-    return this.db.transaction((): MessageView => {
+    const result = this.db.transaction((): MessageView => {
       const now = this.now();
       const used = this.capacityUsed();
       if (used >= this.config.capacity) {
@@ -229,6 +241,9 @@ export class LayerChangeStore {
       if (!view) throw new ApiError(500, 'PERSIST_ERROR', '发布后读取消息失败');
       return view;
     })();
+    // 事务提交后再通知：事件只负责唤醒长轮询，等待方被唤醒后自行重新走完整领取事务
+    this.safeHook(() => this.hooks.onPublished?.(layer));
+    return result;
   }
 
   // ---------- 领取 ----------
@@ -301,7 +316,7 @@ export class LayerChangeStore {
   // ---------- 确认 ----------
 
   ack(subscriberId: string, rawCredential: string): AckResult {
-    return this.db.transaction((): AckResult => {
+    const result = this.db.transaction((): AckResult => {
       const now = this.now();
       const cred = this.resolveValidCredential(subscriberId, rawCredential, now);
 
@@ -347,12 +362,15 @@ export class LayerChangeStore {
         capacityLimit: this.config.capacity,
       };
     })();
+    // 确认后游标推进，同订阅同图层的等待方可立即重试领取下一条
+    this.safeHook(() => this.hooks.onAcked?.(subscriberId, result.layer));
+    return result;
   }
 
   // ---------- 交还并暂挂图层（仅影响本订阅 × 本图层） ----------
 
   returnAndSuspend(subscriberId: string, rawCredential: string): ReturnResult {
-    return this.db.transaction((): ReturnResult => {
+    const result = this.db.transaction((): ReturnResult => {
       const now = this.now();
       const cred = this.resolveValidCredential(subscriberId, rawCredential, now);
 
@@ -399,6 +417,12 @@ export class LayerChangeStore {
         capacityLimit: this.config.capacity,
       };
     })();
+    // 交还时已有更高恢复版本：同一消息可立即重领，钩子按 immediatelyReclaimable 决定是否唤醒；
+    // 暂挂生效时不唤醒，等待更高恢复版本的通知事件。
+    this.safeHook(() =>
+      this.hooks.onReturned?.(subscriberId, result.layer, result.suspension.immediatelyReclaimable),
+    );
+    return result;
   }
 
   // ---------- 资源管理程序：图层恢复版本通知 ----------
@@ -410,7 +434,7 @@ export class LayerChangeStore {
     }
     const version = versionInput;
 
-    return this.db.transaction((): RecoveryResult => {
+    const result = this.db.transaction((): RecoveryResult => {
       const now = this.now();
       const previous = this.currentRecoveryVersion(layer);
       const advanced = version > previous;
@@ -451,6 +475,11 @@ export class LayerChangeStore {
 
       return { ok: true, layer, receivedVersion: version, currentVersion: current, advanced, lifted };
     })();
+    // 只有版本真正推进才可能解除暂挂：重复 / 乱序旧通知不产生唤醒（无关变更不触发重查）
+    if (result.advanced) {
+      this.safeHook(() => this.hooks.onRecoveryAdvanced?.(layer));
+    }
+    return result;
   }
 
   // ---------- 运维快照 / 状态查询 ----------
@@ -578,6 +607,15 @@ export class LayerChangeStore {
   }
 
   // ---------- 内部辅助 ----------
+
+  /** 事件钩子不允许影响已提交事务的结果：任何异常都被吞掉并记录不到调用方 */
+  private safeHook(fn: () => void): void {
+    try {
+      fn();
+    } catch {
+      /* 长轮询唤醒失败不影响消息正确性：等待方仍会在超时时重新领取 */
+    }
+  }
 
   private getStateRow(subscriberId: string, layer: string): StateRow | undefined {
     return this.db

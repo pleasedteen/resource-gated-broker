@@ -4,5 +4,6 @@ data/*.db
 data/*.db-wal
 data/*.db-shm
 .verify-run/
+.verify-wait-run/
 *.log
 npm-debug.log*

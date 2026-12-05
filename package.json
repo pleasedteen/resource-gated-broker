@@ -9,6 +9,7 @@
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "start": "node dist/server.js --config config/service.config.json",
     "verify": "npm run build && node scripts/verify.mjs",
+    "verify:wait": "npm run build && node scripts/verify-wait.mjs",
     "demo": "npm run verify",
     "test": "npm run verify"
   },
